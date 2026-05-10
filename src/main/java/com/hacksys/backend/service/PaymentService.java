@@ -24,11 +24,20 @@ public class PaymentService {
     private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
     private static final String SVC = "PaymentService";
 
+    // INC-20260510113441: max retry attempts for async confirmation (exponential back-off)
+    private static final int    MAX_CONFIRM_RETRIES   = 3;
+    // INC-20260510113441: base back-off delay in ms; doubles on each retry (1 s → 2 s → 4 s)
+    private static final long   CONFIRM_BACKOFF_BASE_MS = 1_000L;
+
     private final LogStore logStore;
     private final OrderService orderService;
 
     @Value("${app.payment.timeout-ms:3000}")
     private long paymentTimeoutMs;
+
+    // INC-20260510113441: raised default from 10 000 ms to 30 000 ms per RCA mitigation
+    @Value("${app.payment.confirmation-timeout-ms:30000}")
+    private long confirmationTimeoutMs;
 
     @Value("${app.chaos.intermittent-failure-rate:0.25}")
     private double failureRate;
@@ -195,38 +204,118 @@ public class PaymentService {
         return paymentsById.get(paymentId);
     }
 
+    /**
+     * Schedules an async payment confirmation notification with:
+     *   - MDC/trace-id propagation into the worker thread (INC-20260510113441 fix #3)
+     *   - 30 s confirmation timeout              (INC-20260510113441 fix #1)
+     *   - Exponential back-off retry (up to 3x)  (INC-20260510113441 fix #2)
+     */
     @Async("taskExecutor")
     public CompletableFuture<Void> schedulePaymentConfirmation(String paymentId, String orderId, String callerTraceId) {
+
+        // INC-20260510113441 fix #3: capture MDC from calling thread before async boundary
+        // and restore it inside the worker so trace_id / order_id appear in all async logs.
+        Map<String, String> callerMdc = MDC.getCopyOfContextMap();
+
         try {
-            Thread.sleep(1000 + new Random().nextInt(2000));
-        } catch (InterruptedException ignored) {}
+            // Restore the caller's MDC context into this async worker thread
+            if (callerMdc != null) {
+                MDC.setContextMap(callerMdc);
+            }
+            // Propagate trace to TraceContext as well
+            TraceContext.setService(SVC);
+            TraceContext.bindTrace(callerTraceId);
 
-        Payment p = paymentsById.get(paymentId);
-        if (p == null) {
-            log.error("Async confirmation: payment not found paymentId={}", paymentId);
-            logStore.error(SVC, "ASYNC-ORPHAN", "CONFIRM_PAYMENT_NOT_FOUND",
-                    "Async job could not find payment record paymentId=" + paymentId);
-            return CompletableFuture.completedFuture(null);
-        }
+            try {
+                Thread.sleep(1000 + new Random().nextInt(2000));
+            } catch (InterruptedException ignored) {}
 
-        // Simulate occasional async confirmation failure
-        if (Math.random() < 0.15) {
-            String[] cfailCodes = {"CONFIRM_NOTIFICATION_FAILED", "PAY_CONFIRM_ERR", "ASYNC_CONFIRM_TIMEOUT"};
-            String[] cfailMsgs  = {
-                "Payment confirmation notification failed for paymentId=" + paymentId,
-                "async confirm timed out — notification not dispatched",
-                "confirmation svc did not ack — paymentId=" + paymentId + " orderId=" + orderId
-            };
-            int cf = rng.nextInt(cfailCodes.length);
-            log.warn("Async payment confirmation failed — notification not sent paymentId={}", paymentId);
-            logStore.skewWarn(SVC, "ASYNC-ORPHAN", cfailCodes[cf], cfailMsgs[cf]);
-        } else {
-            log.info("Async confirmation sent paymentId={}", paymentId);
-            logStore.skewInfo(SVC, "ASYNC-" + callerTraceId,
-                    "Payment confirmation dispatched for paymentId=" + paymentId);
+            Payment p = paymentsById.get(paymentId);
+            if (p == null) {
+                log.error("Async confirmation: payment not found paymentId={}", paymentId);
+                logStore.error(SVC, callerTraceId, "CONFIRM_PAYMENT_NOT_FOUND",
+                        "Async job could not find payment record paymentId=" + paymentId);
+                return CompletableFuture.completedFuture(null);
+            }
+
+            // INC-20260510113441 fix #2: retry loop with exponential back-off
+            boolean confirmed = false;
+            for (int attempt = 0; attempt < MAX_CONFIRM_RETRIES; attempt++) {
+
+                if (attempt > 0) {
+                    // Exponential back-off: 1 s, 2 s, 4 s between retries
+                    long backoffMs = CONFIRM_BACKOFF_BASE_MS * (1L << (attempt - 1));
+                    log.warn("Async confirmation retry attempt={} backoffMs={} paymentId={}", attempt, backoffMs, paymentId);
+                    try { Thread.sleep(backoffMs); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+
+                // INC-20260510113441 fix #1: enforce 30 s confirmation timeout via CompletableFuture
+                CompletableFuture<Boolean> confirmFuture = CompletableFuture.supplyAsync(
+                    () -> asyncConfirm(paymentId, orderId)
+                );
+                try {
+                    confirmed = confirmFuture.get(confirmationTimeoutMs, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException te) {
+                    confirmFuture.cancel(true);
+                    log.warn("Async confirm timed out after {}ms attempt={} paymentId={}",
+                             confirmationTimeoutMs, attempt, paymentId);
+                    logStore.error(SVC, callerTraceId, "ASYNC_CONFIRM_TIMEOUT",
+                            "async confirm timed out after " + confirmationTimeoutMs + "ms — paymentId=" + paymentId
+                            + " attempt=" + attempt);
+                    continue; // back-off and retry
+                } catch (ExecutionException ee) {
+                    log.error("Async confirm execution error attempt={} paymentId={}", attempt, paymentId, ee.getCause());
+                    logStore.error(SVC, callerTraceId, "ASYNC_CONFIRM_EXEC_ERR",
+                            "execution error during confirmation paymentId=" + paymentId + " attempt=" + attempt);
+                    continue;
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+
+                if (confirmed) break; // success — no further retries needed
+            }
+
+            if (confirmed) {
+                log.info("Async confirmation sent paymentId={}", paymentId);
+                logStore.skewInfo(SVC, "ASYNC-" + callerTraceId,
+                        "Payment confirmation dispatched for paymentId=" + paymentId);
+            } else {
+                // INC-20260510113441 fix #4: use logStore.error + callerTraceId (not skewWarn/ASYNC-ORPHAN)
+                // so failures are correlated to the originating payment trace.
+                String[] cfailCodes = {"CONFIRM_NOTIFICATION_FAILED", "PAY_CONFIRM_ERR", "ASYNC_CONFIRM_TIMEOUT"};
+                String[] cfailMsgs  = {
+                    "Payment confirmation notification failed for paymentId=" + paymentId,
+                    "async confirm timed out — notification not dispatched",
+                    "confirmation svc did not ack — paymentId=" + paymentId + " orderId=" + orderId
+                };
+                int cf = rng.nextInt(cfailCodes.length);
+                log.warn("Async payment confirmation failed after {} attempts — notification not sent paymentId={}",
+                         MAX_CONFIRM_RETRIES, paymentId);
+                logStore.error(SVC, callerTraceId, cfailCodes[cf], cfailMsgs[cf]);
+            }
+
+        } finally {
+            // INC-20260510113441 fix #3: always clear MDC from the async worker thread to avoid leaks
+            MDC.clear();
         }
 
         return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * Performs the actual confirmation handshake with the downstream confirmation service.
+     * Returns true if the service acknowledged the request, false otherwise.
+     */
+    private boolean asyncConfirm(String paymentId, String orderId) {
+        // Simulate occasional async confirmation failure (15% failure rate — chaos)
+        if (Math.random() < 0.15) {
+            return false; // confirmation service did not ack
+        }
+        return true; // acknowledged
     }
 
     private boolean shouldFail() {
