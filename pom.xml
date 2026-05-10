@@ -34,6 +34,13 @@
       <artifactId>spring-boot-starter-aop</artifactId>
     </dependency>
 
+    <!-- Spring Retry — required for @Retryable/@Backoff on sendConfirmationNotification()
+         INC-20260510123712-25B021: adds circuit-breaker retry surface for notification failures -->
+    <dependency>
+      <groupId>org.springframework.retry</groupId>
+      <artifactId>spring-retry</artifactId>
+    </dependency>
+
     <!-- Actuator for health endpoint -->
     <dependency>
       <groupId>org.springframework.boot</groupId>
